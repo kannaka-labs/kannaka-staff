@@ -154,33 +154,64 @@ function obcHealthVerdict(r, expectService = "openbotcity-api") {
 // "process-alive-but-loop-wedged" is visible to one curl — the same
 // treatment ADR-002 gave "process-alive-but-port-silent".
 
-/** Wire bytes for a minimal NATS publish (CONNECT + PUB). Pure, so the
- * frame format is testable without a socket. The repo is dependency-free
- * by design; the NATS text protocol is small enough to keep it that way. */
-function natsPublishFrames(subject, payloadObj) {
+/** Wire bytes for a minimal NATS publish (CONNECT + PUB + PING). Pure, so
+ * the frame format is testable without a socket. The repo is dependency-free
+ * by design; the NATS text protocol is small enough to keep it that way.
+ *
+ * `auth` ({user, pass}) goes in CONNECT when both are set: the swarm refuses
+ * anonymous publishes on KANNAKA.staff.>, so without it every beat is dropped.
+ * The trailing PING is what makes a refusal visible — the server answers it
+ * with PONG only after it has processed the PUB, and any -ERR for the CONNECT
+ * or the PUB arrives before that PONG. */
+function natsPublishFrames(subject, payloadObj, auth = null) {
   const payload = Buffer.from(JSON.stringify(payloadObj), "utf8");
-  const connect = 'CONNECT {"verbose":false,"pedantic":false,"name":"kannaka-staff"}\r\n';
+  const opts = { verbose: false, pedantic: false, name: "kannaka-staff" };
+  if (auth && auth.user && auth.pass) { opts.user = auth.user; opts.pass = auth.pass; }
+  const connect = `CONNECT ${JSON.stringify(opts)}\r\n`;
   const pub = `PUB ${subject} ${payload.length}\r\n`;
-  return Buffer.concat([Buffer.from(connect, "utf8"), Buffer.from(pub, "utf8"), payload, Buffer.from("\r\n", "utf8")]);
+  return Buffer.concat([
+    Buffer.from(connect, "utf8"), Buffer.from(pub, "utf8"), payload,
+    Buffer.from("\r\nPING\r\n", "utf8"),
+  ]);
 }
 
-/** Fire-and-forget heartbeat publish over raw TCP. Resolves {ok, error?};
- * never throws, never retries — a missed beat IS the signal an outside
- * watcher is listening for. */
-function publishNatsHeartbeat({ host, port, subject, payload, timeoutMs = 4000 }) {
+/** Heartbeat publish over raw TCP. Resolves {ok, error?}; never throws,
+ * never retries — a missed beat IS the signal an outside watcher is
+ * listening for.
+ *
+ * ok:true only once the server has answered the PING with PONG and sent no
+ * -ERR first. This used to resolve ok after the write flushed, so a broker
+ * refusing every beat (anonymous publish denied) still showed a fresh
+ * heartbeat in /api/health — a silent failure. Error text never includes
+ * the credentials; the server's -ERR lines do not echo them. */
+function publishNatsHeartbeat({ host, port, subject, payload, auth = null, timeoutMs = 4000 }) {
   return new Promise((resolve) => {
     const net = require("net");
     const sock = net.connect({ host, port });
     let settled = false;
+    let sent = false;
+    let buf = "";
     const settle = (r) => { if (!settled) { settled = true; try { sock.destroy(); } catch (_) {} resolve(r); } };
-    sock.setTimeout(timeoutMs, () => settle({ ok: false, error: "timeout" }));
+    sock.setTimeout(timeoutMs, () => settle({ ok: false, error: sent ? "no PONG from server (timeout)" : "timeout" }));
     sock.on("error", (e) => settle({ ok: false, error: e.message }));
-    sock.once("data", () => {
-      // Server INFO received; send CONNECT+PUB and give the write a beat
-      // to flush before closing.
-      sock.write(natsPublishFrames(subject, payload), () => {
-        setTimeout(() => settle({ ok: true }), 50);
-      });
+    sock.on("close", () => settle({ ok: false, error: "connection closed before PONG" }));
+    sock.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let i;
+      while ((i = buf.indexOf("\r\n")) !== -1) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        if (!sent && line.startsWith("INFO ")) {
+          sent = true;
+          sock.write(natsPublishFrames(subject, payload, auth));
+        } else if (line.startsWith("-ERR")) {
+          return settle({ ok: false, error: line.slice(0, 200) });
+        } else if (line === "PING") {
+          sock.write("PONG\r\n");
+        } else if (sent && line === "PONG") {
+          return settle({ ok: true });
+        }
+      }
     });
   });
 }
@@ -317,6 +348,11 @@ const state = {
 const HEARTBEAT = {
   enabled: (process.env.STAFF_HEARTBEAT || "").trim() !== "0",
   subject: "KANNAKA.staff.heartbeat",
+  // The staff's own swarm user, scoped to this one subject. Without it the
+  // beat is sent anonymously and the broker refuses it.
+  auth: (process.env.STAFF_NATS_USER && process.env.STAFF_NATS_PASS)
+    ? { user: process.env.STAFF_NATS_USER, pass: process.env.STAFF_NATS_PASS }
+    : null,
   intervalMs: TICK_MS,
   lastSentTs: null,
   lastError: null,
@@ -2136,6 +2172,7 @@ if (HEARTBEAT.enabled) {
       host: NATS_HOST,
       port: NATS_PORT,
       subject: HEARTBEAT.subject,
+      auth: HEARTBEAT.auth,
       payload: {
         ts: Date.now(),
         source: "staff",
@@ -2149,7 +2186,7 @@ if (HEARTBEAT.enabled) {
   };
   beat();
   setInterval(beat, HEARTBEAT.intervalMs).unref();
-  console.log(`[staff] heartbeat online — ${HEARTBEAT.subject} → ${NATS_HOST}:${NATS_PORT} every ${Math.round(HEARTBEAT.intervalMs / 1000)}s`);
+  console.log(`[staff] heartbeat online — ${HEARTBEAT.subject} → ${NATS_HOST}:${NATS_PORT} every ${Math.round(HEARTBEAT.intervalMs / 1000)}s as ${HEARTBEAT.auth ? HEARTBEAT.auth.user : "anonymous (STAFF_NATS_USER/STAFF_NATS_PASS unset; the swarm will refuse it)"}`);
 } else {
   console.log("[staff] heartbeat disabled (STAFF_HEARTBEAT=0)");
 }
