@@ -88,12 +88,63 @@ test("W5: publish frames are CONNECT + PUB with an exact byte count", () => {
   );
 });
 
+test("W5: credentials ride in CONNECT, and a PING follows the PUB", () => {
+  const frames = natsPublishFrames("KANNAKA.staff.heartbeat", { a: 1 }, { user: "staff", pass: "p" }).toString("utf8");
+  const connect = JSON.parse(frames.split("\r\n")[0].slice("CONNECT ".length));
+  assert.strictEqual(connect.user, "staff");
+  assert.strictEqual(connect.pass, "p");
+  assert.ok(frames.endsWith("\r\nPING\r\n"));
+  const anon = JSON.parse(natsPublishFrames("S", {}).toString("utf8").split("\r\n")[0].slice("CONNECT ".length));
+  assert.ok(!("user" in anon) && !("pass" in anon));
+});
+
+/** A fake broker: sends INFO, then answers each PING with `reply`. */
+function fakeNats(received, reply = "PONG\r\n") {
+  return net.createServer((sock) => {
+    sock.write('INFO {"server_id":"fake"}\r\n');
+    sock.on("data", (d) => {
+      const s = d.toString("utf8");
+      received.push(s);
+      if (s.includes("PING\r\n") && reply) sock.write(reply);
+    });
+  });
+}
+
+test("W5: a refused publish (-ERR before PONG) is reported, not counted as sent", async () => {
+  const received = [];
+  const server = fakeNats(received, "-ERR 'Permissions Violation for Publish to \"KANNAKA.staff.heartbeat\"'\r\nPONG\r\n");
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const r = await publishNatsHeartbeat({
+      host: "127.0.0.1", port: server.address().port,
+      subject: "KANNAKA.staff.heartbeat", payload: { ts: 1 }, timeoutMs: 3000,
+    });
+    assert.strictEqual(r.ok, false);
+    assert.match(r.error, /Permissions Violation/);
+  } finally {
+    server.close();
+  }
+});
+
+test("W5: no PONG means no proof of delivery", async () => {
+  const received = [];
+  const server = fakeNats(received, null);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const r = await publishNatsHeartbeat({
+      host: "127.0.0.1", port: server.address().port,
+      subject: "KANNAKA.staff.heartbeat", payload: { ts: 1 }, timeoutMs: 800,
+    });
+    assert.strictEqual(r.ok, false);
+    assert.match(r.error, /PONG/);
+  } finally {
+    server.close();
+  }
+});
+
 test("W5: heartbeat publishes over loopback to a fake NATS server", async () => {
   const received = [];
-  const server = net.createServer((sock) => {
-    sock.write('INFO {"server_id":"fake"}\r\n');
-    sock.on("data", (d) => received.push(d.toString("utf8")));
-  });
+  const server = fakeNats(received);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
   try {
